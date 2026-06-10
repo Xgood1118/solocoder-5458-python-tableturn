@@ -219,6 +219,9 @@ class EmptyTableAnalyzer:
 class RevenueAnalyzer:
     def __init__(self, merged_df: pd.DataFrame):
         self.df = merged_df[merged_df['status'] == 'completed'].copy()
+        for col in ['total_amount', 'people_count', 'min_spend', 'capacity']:
+            if col in self.df.columns:
+                self.df[col] = self.df[col].fillna(0)
 
     def get_avg_spend_per_table(self, store_name: Optional[str] = None) -> Dict:
         df = self.df

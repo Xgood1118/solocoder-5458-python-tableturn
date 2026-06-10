@@ -72,20 +72,10 @@ class DataLoader:
     def __init__(self, start_date: str = '2025-06-01', days: int = 30):
         self.turn_module = TurnModule(start_date, days)
         self.table_module = TableModule()
+        self._table_info_map = self._build_table_info_map()
 
         turns = self.turn_module.get_all_turns()
-        table_info_map = {}
-        for store, tables in self.table_module.get_all_tables().items():
-            for t in tables:
-                table_info_map[(store, t['table_id'])] = t
-
-        for turn in turns:
-            key = (turn['store_name'], turn['table_id'])
-            if key in table_info_map:
-                tinfo = table_info_map[key]
-                turn['table_type'] = tinfo['table_type']
-                turn['capacity'] = tinfo['capacity']
-                turn['min_spend'] = tinfo['min_spend']
+        self._enrich_turns_with_table_info(turns)
 
         orders = _generate_orders_from_turns(turns, invalid_count=200)
         self.order_module = OrderModule.__new__(OrderModule)
@@ -94,6 +84,58 @@ class DataLoader:
         self.merged_df = pd.DataFrame()
         self.invalid_orders: List[Dict] = []
         self._merge_data()
+
+    def _build_table_info_map(self) -> Dict[Tuple, Dict]:
+        table_info_map = {}
+        for store, tables in self.table_module.get_all_tables().items():
+            for t in tables:
+                key = (store, t['table_id'])
+                table_info_map[key] = t
+        return table_info_map
+
+    def _enrich_turns_with_table_info(self, turns: List[Dict]):
+        for turn in turns:
+            key = (turn['store_name'], turn['table_id'])
+            tinfo = self._table_info_map.get(key, {})
+            turn['table_type'] = tinfo.get('table_type', '未知')
+            turn['capacity'] = tinfo.get('capacity', 0)
+            turn['min_spend'] = tinfo.get('min_spend', 0)
+
+    def _fill_table_info_in_df(self, turns_df: pd.DataFrame) -> pd.DataFrame:
+        table_type_map = {}
+        capacity_map = {}
+        min_spend_map = {}
+        for key, tinfo in self._table_info_map.items():
+            store, tid = key
+            composite = f"{store}|{tid}"
+            table_type_map[composite] = tinfo.get('table_type', '未知')
+            capacity_map[composite] = tinfo.get('capacity', 0)
+            min_spend_map[composite] = tinfo.get('min_spend', 0)
+
+        composite_key = turns_df['store_name'] + '|' + turns_df['table_id']
+
+        if 'table_type' not in turns_df.columns:
+            turns_df['table_type'] = composite_key.map(table_type_map).fillna('未知')
+        else:
+            mask = turns_df['table_type'].isna()
+            if mask.any():
+                turns_df.loc[mask, 'table_type'] = composite_key[mask].map(table_type_map).fillna('未知')
+
+        if 'capacity' not in turns_df.columns:
+            turns_df['capacity'] = composite_key.map(capacity_map).fillna(0)
+        else:
+            mask = turns_df['capacity'].isna()
+            if mask.any():
+                turns_df.loc[mask, 'capacity'] = composite_key[mask].map(capacity_map).fillna(0)
+
+        if 'min_spend' not in turns_df.columns:
+            turns_df['min_spend'] = composite_key.map(min_spend_map).fillna(0)
+        else:
+            mask = turns_df['min_spend'].isna()
+            if mask.any():
+                turns_df.loc[mask, 'min_spend'] = composite_key[mask].map(min_spend_map).fillna(0)
+
+        return turns_df
 
     def _merge_data(self):
         orders = self.order_module.get_all_orders()
@@ -120,31 +162,7 @@ class DataLoader:
             (turns_df['checkout_time'] - turns_df['open_time']).dt.total_seconds() / 60
         )
 
-        table_info_map = {}
-        for store_tables in tables.values():
-            for t in store_tables:
-                key = (t['store_name'], t['table_id'])
-                table_info_map[key] = t
-
-        if 'table_type' not in turns_df.columns:
-            turns_df['table_type'] = turns_df.apply(
-                lambda row: table_info_map.get(
-                    (row['store_name'], row['table_id']), {}
-                ).get('table_type', '未知'),
-                axis=1
-            )
-            turns_df['capacity'] = turns_df.apply(
-                lambda row: table_info_map.get(
-                    (row['store_name'], row['table_id']), {}
-                ).get('capacity', 0),
-                axis=1
-            )
-            turns_df['min_spend'] = turns_df.apply(
-                lambda row: table_info_map.get(
-                    (row['store_name'], row['table_id']), {}
-                ).get('min_spend', 0),
-                axis=1
-            )
+        turns_df = self._fill_table_info_in_df(turns_df)
 
         all_merged = []
         invalid_list = []
@@ -201,12 +219,6 @@ class DataLoader:
         self.merged_df = pd.DataFrame(all_merged)
         self.invalid_orders = invalid_list
 
-    def get_merged_data(self) -> pd.DataFrame:
-        return self.merged_df.copy()
-
-    def get_invalid_orders(self) -> List[Dict]:
-        return self.invalid_orders
-
     def add_order(self, order: Dict):
         self.order_module.add_order(order)
         self._merge_data()
@@ -216,9 +228,46 @@ class DataLoader:
         self._merge_data()
 
     def add_turn(self, turn: Dict):
+        self._enrich_turns_with_table_info([turn])
+        self.order_module.add_order(self._create_order_for_turn(turn))
         self.turn_module.add_turn(turn)
         self._merge_data()
 
     def add_turns_batch(self, turns: List[Dict]):
+        self._enrich_turns_with_table_info(turns)
+        for turn in turns:
+            self.order_module.add_order(self._create_order_for_turn(turn))
         self.turn_module.add_turns_batch(turns)
         self._merge_data()
+
+    def _create_order_for_turn(self, turn: Dict) -> Dict:
+        time_offset = timedelta(minutes=random.randint(-2, 2))
+        order_checkout = turn['checkout_time'] + time_offset
+        table_type = turn.get('table_type', '4人桌')
+        if table_type == '2人桌':
+            spend = random.randint(60, 180)
+            people = random.randint(1, 3)
+        elif table_type == '4人桌':
+            spend = random.randint(150, 450)
+            people = random.randint(2, 5)
+        elif table_type == '6人桌':
+            spend = random.randint(350, 900)
+            people = random.randint(4, 7)
+        else:
+            spend = random.randint(800, 3000)
+            people = random.randint(6, 12)
+        return {
+            'order_id': f'O_WHOOK_{datetime.now().strftime("%Y%m%d%H%M%S")}_{random.randint(1000,9999)}',
+            'store_name': turn['store_name'],
+            'table_id': turn['table_id'],
+            'checkout_time_str': order_checkout.strftime('%Y-%m-%d %H:%M:%S'),
+            'total_amount': spend,
+            'people_count': people,
+            'is_paid': True,
+        }
+
+    def get_merged_data(self) -> pd.DataFrame:
+        return self.merged_df.copy()
+
+    def get_invalid_orders(self) -> List[Dict]:
+        return self.invalid_orders

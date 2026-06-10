@@ -37,21 +37,46 @@ def generate_turn_data(start_date: str, days: int = 30) -> List[Dict]:
                         meal_duration = 120
 
                     if table_type == '2人桌':
-                        turns_per_day = int(random.randint(3, 6) * store_factor * weekend_factor)
+                        morning_turns = random.randint(0, 1)
+                        lunch_turns = random.randint(1, 2)
+                        dinner_turns = random.randint(1, 2)
+                        night_turns = random.randint(0, 1)
                     elif table_type == '4人桌':
-                        turns_per_day = int(random.randint(2, 5) * store_factor * weekend_factor)
+                        morning_turns = random.randint(0, 1)
+                        lunch_turns = random.randint(1, 2)
+                        dinner_turns = random.randint(1, 2)
+                        night_turns = random.randint(0, 1)
                     elif table_type == '6人桌':
-                        turns_per_day = int(random.randint(1, 3) * store_factor * weekend_factor)
+                        morning_turns = random.randint(0, 0)
+                        lunch_turns = random.randint(0, 1)
+                        dinner_turns = random.randint(1, 2)
+                        night_turns = 0
                     else:
-                        turns_per_day = int(random.randint(0, 2) * store_factor * weekend_factor)
+                        morning_turns = 0
+                        lunch_turns = random.randint(0, 1)
+                        dinner_turns = random.randint(0, 1)
+                        night_turns = 0
 
-                    base_hours = [12, 13, 18, 19, 20]
-                    if table_type in ['2人桌', '4人桌']:
-                        base_hours = [12, 13, 18, 19, 20, 22]
+                    morning_hours = [8, 9]
+                    lunch_hours = [11, 12, 13]
+                    dinner_hours = [17, 18, 19, 20]
+                    night_hours = [21, 22]
 
-                    for turn in range(min(turns_per_day, len(base_hours))):
-                        hour = base_hours[turn % len(base_hours)] + random.randint(-1, 1)
-                        hour = max(7, min(22, hour))
+                    all_hours = []
+                    for _ in range(morning_turns):
+                        all_hours.append(random.choice(morning_hours))
+                    for _ in range(lunch_turns):
+                        all_hours.append(random.choice(lunch_hours))
+                    for _ in range(dinner_turns):
+                        all_hours.append(random.choice(dinner_hours))
+                    for _ in range(night_turns):
+                        all_hours.append(random.choice(night_hours))
+
+                    all_hours.sort()
+                    max_turns = int(len(all_hours) * store_factor * weekend_factor)
+                    all_hours = all_hours[:max_turns]
+
+                    for hour in all_hours:
                         minute = random.randint(0, 59)
 
                         open_time = current_date.replace(

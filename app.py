@@ -1,9 +1,13 @@
 import sys
 import os
 import io
-from datetime import datetime
+import json
+import numpy as np
+import pandas as pd
+from datetime import datetime, date
 
 from flask import Flask, jsonify, request, send_file
+from flask.json.provider import DefaultJSONProvider
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -15,7 +19,30 @@ from analysis.alerts import AlertSystem, QueueAnalyzer
 from report.generator import ReportGenerator
 
 
+class CustomJSONProvider(DefaultJSONProvider):
+    def dumps(self, obj, **kwargs):
+        kwargs.setdefault('default', self._convert)
+        return json.dumps(obj, **kwargs)
+
+    @staticmethod
+    def _convert(obj):
+        if isinstance(obj, (np.integer,)):
+            return int(obj)
+        if isinstance(obj, (np.floating,)):
+            return float(obj)
+        if isinstance(obj, (np.ndarray,)):
+            return obj.tolist()
+        if isinstance(obj, (pd.Timestamp,)):
+            return obj.isoformat()
+        if isinstance(obj, (datetime,)):
+            return obj.isoformat()
+        if isinstance(obj, (date,)):
+            return obj.isoformat()
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 app = Flask(__name__)
+app.json = CustomJSONProvider(app)
 
 data_loader = DataLoader(start_date='2025-06-01', days=30)
 
