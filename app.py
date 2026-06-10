@@ -1,0 +1,386 @@
+import sys
+import os
+import io
+from datetime import datetime
+
+from flask import Flask, jsonify, request, send_file
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from config import PORT, HOST
+from data.loader import DataLoader
+from analysis.compare import CompareEngine
+from analysis.metrics import MealDurationAnalyzer, EmptyTableAnalyzer, RevenueAnalyzer
+from analysis.alerts import AlertSystem, QueueAnalyzer
+from report.generator import ReportGenerator
+
+
+app = Flask(__name__)
+
+data_loader = DataLoader(start_date='2025-06-01', days=30)
+
+
+def _refresh_analyzers():
+    global compare_engine, meal_duration_analyzer, empty_table_analyzer
+    global revenue_analyzer, alert_system, queue_analyzer, report_generator
+
+    df = data_loader.get_merged_data()
+    table_mod = data_loader.table_module
+
+    compare_engine = CompareEngine(df, table_mod)
+    meal_duration_analyzer = MealDurationAnalyzer(df)
+    empty_table_analyzer = EmptyTableAnalyzer(df, table_mod)
+    revenue_analyzer = RevenueAnalyzer(df)
+    alert_system = AlertSystem(df, table_mod)
+    queue_analyzer = QueueAnalyzer(df, table_mod)
+    report_generator = ReportGenerator(
+        compare_engine,
+        meal_duration_analyzer,
+        empty_table_analyzer,
+        revenue_analyzer,
+        alert_system,
+        queue_analyzer,
+    )
+
+
+_refresh_analyzers()
+
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    return jsonify({
+        'status': 'ok',
+        'timestamp': datetime.now().isoformat(),
+        'data_count': len(data_loader.get_merged_data()),
+        'invalid_orders_count': len(data_loader.get_invalid_orders()),
+    })
+
+
+@app.route('/api/turnover/store', methods=['GET'])
+def get_turnover_by_store():
+    store = request.args.get('store')
+    result = compare_engine.calculate_turnover_rate('store', store_filter=store)
+    return jsonify(result)
+
+
+@app.route('/api/turnover/segment', methods=['GET'])
+def get_turnover_by_segment():
+    store = request.args.get('store')
+    result = compare_engine.calculate_turnover_rate('segment', store_filter=store)
+    return jsonify(result)
+
+
+@app.route('/api/turnover/weekday', methods=['GET'])
+def get_turnover_by_weekday():
+    store = request.args.get('store')
+    result = compare_engine.calculate_turnover_rate('weekday', store_filter=store)
+    return jsonify(result)
+
+
+@app.route('/api/turnover/holiday', methods=['GET'])
+def get_turnover_by_holiday():
+    store = request.args.get('store')
+    result = compare_engine.calculate_turnover_rate('holiday', store_filter=store)
+    return jsonify(result)
+
+
+@app.route('/api/turnover/table-type', methods=['GET'])
+def get_turnover_by_table_type():
+    store = request.args.get('store')
+    result = compare_engine.calculate_turnover_rate('table_type', store_filter=store)
+    return jsonify(result)
+
+
+@app.route('/api/turnover/overview', methods=['GET'])
+def get_turnover_overview():
+    store = request.args.get('store')
+    rate = compare_engine.get_overall_turnover_rate(store)
+    return jsonify({
+        'store': store if store else '全部门店',
+        'overall_turnover_rate': rate,
+    })
+
+
+@app.route('/api/duration/avg', methods=['GET'])
+def get_avg_duration():
+    store = request.args.get('store')
+    result = meal_duration_analyzer.get_avg_duration(store)
+    return jsonify(result)
+
+
+@app.route('/api/duration/by-segment', methods=['GET'])
+def get_duration_by_segment():
+    store = request.args.get('store')
+    result = meal_duration_analyzer.get_duration_by_segment(store)
+    return jsonify(result)
+
+
+@app.route('/api/duration/by-store', methods=['GET'])
+def get_duration_by_store():
+    result = meal_duration_analyzer.get_duration_by_store()
+    return jsonify(result)
+
+
+@app.route('/api/duration/long-meals', methods=['GET'])
+def get_long_meals():
+    store = request.args.get('store')
+    top = int(request.args.get('top', 20))
+    result = meal_duration_analyzer.get_long_meal_tables(store, top)
+    return jsonify({'items': result, 'count': len(result)})
+
+
+@app.route('/api/empty-table/by-segment', methods=['GET'])
+def get_empty_table_by_segment():
+    store = request.args.get('store')
+    result = empty_table_analyzer.get_empty_table_rate_by_segment(store)
+    return jsonify(result)
+
+
+@app.route('/api/empty-table/by-store', methods=['GET'])
+def get_empty_table_by_store():
+    result = empty_table_analyzer.get_empty_table_rate_by_store()
+    return jsonify(result)
+
+
+@app.route('/api/revenue/per-table', methods=['GET'])
+def get_revenue_per_table():
+    store = request.args.get('store')
+    result = revenue_analyzer.get_avg_spend_per_table(store)
+    return jsonify(result)
+
+
+@app.route('/api/revenue/per-person', methods=['GET'])
+def get_revenue_per_person():
+    store = request.args.get('store')
+    result = revenue_analyzer.get_avg_spend_per_person(store)
+    return jsonify(result)
+
+
+@app.route('/api/revenue/min-spend', methods=['GET'])
+def get_min_spend_achievement():
+    store = request.args.get('store')
+    result = revenue_analyzer.get_min_spend_achievement(store)
+    return jsonify(result)
+
+
+@app.route('/api/revenue/by-segment', methods=['GET'])
+def get_revenue_by_segment():
+    store = request.args.get('store')
+    result = revenue_analyzer.get_revenue_by_segment(store)
+    return jsonify(result)
+
+
+@app.route('/api/revenue/by-table-type', methods=['GET'])
+def get_revenue_by_table_type():
+    store = request.args.get('store')
+    result = revenue_analyzer.get_revenue_by_table_type(store)
+    return jsonify(result)
+
+
+@app.route('/api/queue/correlation', methods=['GET'])
+def get_queue_correlation():
+    result = queue_analyzer.get_queue_turnover_correlation()
+    return jsonify(result)
+
+
+@app.route('/api/queue/by-store', methods=['GET'])
+def get_queue_by_store():
+    result = queue_analyzer.get_queue_by_store()
+    return jsonify(result)
+
+
+@app.route('/api/alerts', methods=['GET'])
+def get_alerts():
+    severity = request.args.get('severity')
+    store = request.args.get('store')
+
+    if store:
+        alerts = alert_system.get_store_alerts(store)
+    elif severity == 'high':
+        alerts = alert_system.get_high_severity_alerts()
+    else:
+        alerts = alert_system.get_all_alerts()
+
+    return jsonify({
+        'count': len(alerts),
+        'alerts': alerts,
+    })
+
+
+@app.route('/api/suggestions', methods=['GET'])
+def get_suggestions():
+    suggestions = compare_engine.generate_suggestions()
+    return jsonify({
+        'count': len(suggestions),
+        'suggestions': suggestions,
+    })
+
+
+@app.route('/api/heatmap', methods=['GET'])
+def get_heatmap():
+    df = compare_engine.get_store_heatmap_data()
+    if df.empty:
+        return jsonify({'data': [], 'stores': [], 'dates': []})
+
+    stores = df['store_name'].tolist()
+    date_cols = [c for c in df.columns if c != 'store_name']
+    data = df[date_cols].values.tolist()
+
+    return jsonify({
+        'stores': stores,
+        'dates': date_cols,
+        'data': data,
+    })
+
+
+@app.route('/api/invalid-orders', methods=['GET'])
+def get_invalid_orders():
+    invalid = data_loader.get_invalid_orders()
+    return jsonify({
+        'count': len(invalid),
+        'orders': invalid[:100],
+    })
+
+
+@app.route('/api/report/week', methods=['GET'])
+def get_week_report():
+    try:
+        pdf_bytes = report_generator.generate_report('week')
+        return send_file(
+            io.BytesIO(pdf_bytes),
+            mimetype='application/pdf',
+            as_attachment=True,
+            download_name=f'turnover_weekly_report_{datetime.now().strftime("%Y%m%d")}.pdf',
+        )
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/report/month', methods=['GET'])
+def get_month_report():
+    try:
+        pdf_bytes = report_generator.generate_report('month')
+        return send_file(
+            io.BytesIO(pdf_bytes),
+            mimetype='application/pdf',
+            as_attachment=True,
+            download_name=f'turnover_monthly_report_{datetime.now().strftime("%Y%m%d")}.pdf',
+        )
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/webhook/order', methods=['POST'])
+def webhook_order():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'error': 'No data provided'}), 400
+
+        if 'orders' in data and isinstance(data['orders'], list):
+            data_loader.add_orders_batch(data['orders'])
+            count = len(data['orders'])
+        elif 'order_id' in data:
+            data_loader.add_order(data)
+            count = 1
+        else:
+            return jsonify({'error': 'Invalid order format'}), 400
+
+        _refresh_analyzers()
+
+        return jsonify({
+            'status': 'success',
+            'message': f'Added {count} order(s)',
+            'total_orders': len(data_loader.order_module.get_all_orders()),
+            'merged_count': len(data_loader.get_merged_data()),
+            'invalid_count': len(data_loader.get_invalid_orders()),
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/webhook/turn', methods=['POST'])
+def webhook_turn():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'error': 'No data provided'}), 400
+
+        if 'turns' in data and isinstance(data['turns'], list):
+            turns = []
+            for t in data['turns']:
+                t_copy = t.copy()
+                if 'open_time' in t_copy and isinstance(t_copy['open_time'], str):
+                    t_copy['open_time'] = datetime.fromisoformat(t_copy['open_time'])
+                if 'checkout_time' in t_copy and isinstance(t_copy['checkout_time'], str):
+                    t_copy['checkout_time'] = datetime.fromisoformat(t_copy['checkout_time'])
+                turns.append(t_copy)
+            data_loader.add_turns_batch(turns)
+            count = len(turns)
+        elif 'turn_id' in data:
+            t_copy = data.copy()
+            if 'open_time' in t_copy and isinstance(t_copy['open_time'], str):
+                t_copy['open_time'] = datetime.fromisoformat(t_copy['open_time'])
+            if 'checkout_time' in t_copy and isinstance(t_copy['checkout_time'], str):
+                t_copy['checkout_time'] = datetime.fromisoformat(t_copy['checkout_time'])
+            data_loader.add_turn(t_copy)
+            count = 1
+        else:
+            return jsonify({'error': 'Invalid turn format'}), 400
+
+        _refresh_analyzers()
+
+        return jsonify({
+            'status': 'success',
+            'message': f'Added {count} turn(s)',
+            'total_turns': len(data_loader.turn_module.get_all_turns()),
+            'merged_count': len(data_loader.get_merged_data()),
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/dashboard-summary', methods=['GET'])
+def dashboard_summary():
+    store = request.args.get('store')
+
+    overall_rate = compare_engine.get_overall_turnover_rate(store)
+    avg_duration = meal_duration_analyzer.get_avg_duration(store)
+    avg_spend = revenue_analyzer.get_avg_spend_per_table(store)
+    avg_per_person = revenue_analyzer.get_avg_spend_per_person(store)
+    min_spend = revenue_analyzer.get_min_spend_achievement(store)
+
+    alerts = alert_system.get_store_alerts(store) if store else alert_system.get_all_alerts()
+    high_alerts = [a for a in alerts if a['severity'] == 'high']
+
+    store_data = compare_engine.calculate_turnover_rate('store')
+    top_stores = store_data['items'][:5] if store_data['items'] else []
+
+    suggestions = compare_engine.generate_suggestions()[:5]
+
+    return jsonify({
+        'summary': {
+            'turnover_rate': overall_rate,
+            'avg_meal_duration_min': avg_duration['avg_minutes'],
+            'avg_spend_per_table': avg_spend['avg_per_table'],
+            'avg_spend_per_person': avg_per_person['avg_per_person'],
+            'min_spend_achievement_rate': min_spend['achievement_rate'],
+        },
+        'alerts': {
+            'total': len(alerts),
+            'high_severity': len(high_alerts),
+        },
+        'top_stores': top_stores,
+        'suggestions': suggestions,
+        'data_quality': {
+            'merged_records': len(data_loader.get_merged_data()),
+            'invalid_orders': len(data_loader.get_invalid_orders()),
+        },
+    })
+
+
+if __name__ == '__main__':
+    print(f"Starting Flask server on {HOST}:{PORT}")
+    print(f"Data loaded: {len(data_loader.get_merged_data())} merged records")
+    print(f"Invalid orders: {len(data_loader.get_invalid_orders())}")
+    app.run(host=HOST, port=PORT, debug=True)

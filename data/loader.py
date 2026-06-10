@@ -1,0 +1,224 @@
+import pandas as pd
+import random
+from datetime import datetime, timedelta
+from typing import Dict, List, Tuple
+
+from config import TIME_WINDOW_MINUTES
+from .order import OrderModule
+from .turn import TurnModule
+from .table import TableModule
+from .segment import get_segment_from_time
+
+
+def _generate_orders_from_turns(turns: List[Dict], invalid_count: int = 100) -> List[Dict]:
+    orders = []
+    order_id = 1
+
+    for turn in turns:
+        time_offset = timedelta(
+            minutes=random.randint(-2, 2),
+            seconds=random.randint(-30, 30),
+        )
+        order_checkout = turn['checkout_time'] + time_offset
+
+        table_type = turn.get('table_type', '4人桌')
+        if table_type == '2人桌':
+            spend = random.randint(60, 180)
+            people = random.randint(1, 3)
+        elif table_type == '4人桌':
+            spend = random.randint(150, 450)
+            people = random.randint(2, 5)
+        elif table_type == '6人桌':
+            spend = random.randint(350, 900)
+            people = random.randint(4, 7)
+        else:
+            spend = random.randint(800, 3000)
+            people = random.randint(6, 12)
+
+        orders.append({
+            'order_id': f'O{order_id:08d}',
+            'store_name': turn['store_name'],
+            'table_id': turn['table_id'],
+            'checkout_time_str': order_checkout.strftime('%Y-%m-%d %H:%M:%S'),
+            'total_amount': spend,
+            'people_count': people,
+            'is_paid': True,
+        })
+        order_id += 1
+
+    for i in range(invalid_count):
+        store = random.choice(list(set(t['store_name'] for t in turns)))
+        table_id = f'T{random.randint(1, 30):03d}'
+        base_date = random.choice(turns)['checkout_time']
+        random_time = base_date + timedelta(
+            hours=random.randint(-12, 12),
+            minutes=random.randint(0, 59),
+        )
+        orders.append({
+            'order_id': f'O_INVALID_{i:04d}',
+            'store_name': store,
+            'table_id': table_id,
+            'checkout_time_str': random_time.strftime('%Y-%m-%d %H:%M:%S'),
+            'total_amount': random.randint(50, 500),
+            'people_count': random.randint(1, 8),
+            'is_paid': True,
+        })
+
+    random.shuffle(orders)
+    return orders
+
+
+class DataLoader:
+    def __init__(self, start_date: str = '2025-06-01', days: int = 30):
+        self.turn_module = TurnModule(start_date, days)
+        self.table_module = TableModule()
+
+        turns = self.turn_module.get_all_turns()
+        table_info_map = {}
+        for store, tables in self.table_module.get_all_tables().items():
+            for t in tables:
+                table_info_map[(store, t['table_id'])] = t
+
+        for turn in turns:
+            key = (turn['store_name'], turn['table_id'])
+            if key in table_info_map:
+                tinfo = table_info_map[key]
+                turn['table_type'] = tinfo['table_type']
+                turn['capacity'] = tinfo['capacity']
+                turn['min_spend'] = tinfo['min_spend']
+
+        orders = _generate_orders_from_turns(turns, invalid_count=200)
+        self.order_module = OrderModule.__new__(OrderModule)
+        self.order_module._orders = orders
+
+        self.merged_df = pd.DataFrame()
+        self.invalid_orders: List[Dict] = []
+        self._merge_data()
+
+    def _merge_data(self):
+        orders = self.order_module.get_all_orders()
+        turns = self.turn_module.get_all_turns()
+        tables = self.table_module.get_all_tables()
+
+        orders_df = pd.DataFrame(orders)
+        turns_df = pd.DataFrame(turns)
+
+        if orders_df.empty or turns_df.empty:
+            self.merged_df = pd.DataFrame()
+            self.invalid_orders = []
+            return
+
+        orders_df['checkout_time'] = pd.to_datetime(orders_df['checkout_time_str'])
+        orders_df['date'] = orders_df['checkout_time'].dt.date
+        turns_df['date'] = turns_df['checkout_time'].dt.date
+
+        turns_df['segment'] = turns_df['checkout_time'].apply(get_segment_from_time)
+        turns_df['weekday'] = turns_df['checkout_time'].dt.weekday
+        turns_df['weekday_name'] = turns_df['checkout_time'].dt.day_name()
+        turns_df['is_weekend'] = turns_df['checkout_time'].dt.weekday >= 5
+        turns_df['meal_duration_min'] = (
+            (turns_df['checkout_time'] - turns_df['open_time']).dt.total_seconds() / 60
+        )
+
+        table_info_map = {}
+        for store_tables in tables.values():
+            for t in store_tables:
+                key = (t['store_name'], t['table_id'])
+                table_info_map[key] = t
+
+        if 'table_type' not in turns_df.columns:
+            turns_df['table_type'] = turns_df.apply(
+                lambda row: table_info_map.get(
+                    (row['store_name'], row['table_id']), {}
+                ).get('table_type', '未知'),
+                axis=1
+            )
+            turns_df['capacity'] = turns_df.apply(
+                lambda row: table_info_map.get(
+                    (row['store_name'], row['table_id']), {}
+                ).get('capacity', 0),
+                axis=1
+            )
+            turns_df['min_spend'] = turns_df.apply(
+                lambda row: table_info_map.get(
+                    (row['store_name'], row['table_id']), {}
+                ).get('min_spend', 0),
+                axis=1
+            )
+
+        all_merged = []
+        invalid_list = []
+        time_window = timedelta(minutes=TIME_WINDOW_MINUTES)
+
+        turns_df = turns_df.sort_values(['store_name', 'table_id', 'date', 'checkout_time'])
+        orders_df = orders_df.sort_values(['store_name', 'table_id', 'date', 'checkout_time'])
+
+        turn_groups = turns_df.groupby(['store_name', 'table_id', 'date'])
+        order_groups = orders_df.groupby(['store_name', 'table_id', 'date'])
+
+        turn_group_dict = {name: group for name, group in turn_groups}
+
+        for group_key, order_group in order_groups:
+            if group_key not in turn_group_dict:
+                for _, order in order_group.iterrows():
+                    invalid_list.append(order.to_dict())
+                continue
+
+            turn_group = turn_group_dict[group_key].copy()
+            turn_group = turn_group.sort_values('checkout_time')
+            order_group = order_group.sort_values('checkout_time')
+
+            used_turn_indices = set()
+            turn_list = list(turn_group.iterrows())
+
+            for _, order in order_group.iterrows():
+                order_time = order['checkout_time']
+                best_idx = None
+                best_diff = None
+
+                for idx, (turn_idx, turn) in enumerate(turn_list):
+                    if idx in used_turn_indices:
+                        continue
+                    diff = abs((turn['checkout_time'] - order_time).total_seconds())
+                    if diff <= time_window.total_seconds():
+                        if best_diff is None or diff < best_diff:
+                            best_diff = diff
+                            best_idx = idx
+
+                if best_idx is not None:
+                    turn_idx, turn = turn_list[best_idx]
+                    used_turn_indices.add(best_idx)
+                    merged = turn.to_dict()
+                    merged['order_id'] = order['order_id']
+                    merged['total_amount'] = order['total_amount']
+                    merged['people_count'] = order['people_count']
+                    merged['checkout_time_order'] = order['checkout_time']
+                    merged['time_diff_min'] = best_diff / 60
+                    all_merged.append(merged)
+                else:
+                    invalid_list.append(order.to_dict())
+
+        self.merged_df = pd.DataFrame(all_merged)
+        self.invalid_orders = invalid_list
+
+    def get_merged_data(self) -> pd.DataFrame:
+        return self.merged_df.copy()
+
+    def get_invalid_orders(self) -> List[Dict]:
+        return self.invalid_orders
+
+    def add_order(self, order: Dict):
+        self.order_module.add_order(order)
+        self._merge_data()
+
+    def add_orders_batch(self, orders: List[Dict]):
+        self.order_module.add_orders_batch(orders)
+        self._merge_data()
+
+    def add_turn(self, turn: Dict):
+        self.turn_module.add_turn(turn)
+        self._merge_data()
+
+    def add_turns_batch(self, turns: List[Dict]):
+        self.turn_module.add_turns_batch(turns)
+        self._merge_data()
