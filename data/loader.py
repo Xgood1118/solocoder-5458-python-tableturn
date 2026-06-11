@@ -95,11 +95,16 @@ class DataLoader:
 
     def _enrich_turns_with_table_info(self, turns: List[Dict]):
         for turn in turns:
+            if 'store_name' not in turn or 'table_id' not in turn:
+                turn.setdefault('table_type', '未知')
+                turn.setdefault('capacity', 0)
+                turn.setdefault('min_spend', 0)
+                continue
             key = (turn['store_name'], turn['table_id'])
             tinfo = self._table_info_map.get(key, {})
-            turn['table_type'] = tinfo.get('table_type', '未知')
-            turn['capacity'] = tinfo.get('capacity', 0)
-            turn['min_spend'] = tinfo.get('min_spend', 0)
+            turn['table_type'] = tinfo.get('table_type', turn.get('table_type', '未知'))
+            turn['capacity'] = tinfo.get('capacity', turn.get('capacity', 0))
+            turn['min_spend'] = tinfo.get('min_spend', turn.get('min_spend', 0))
 
     def _fill_table_info_in_df(self, turns_df: pd.DataFrame) -> pd.DataFrame:
         table_type_map = {}
@@ -150,10 +155,36 @@ class DataLoader:
             self.invalid_orders = []
             return
 
-        orders_df['checkout_time'] = pd.to_datetime(orders_df['checkout_time_str'])
-        orders_df['date'] = orders_df['checkout_time'].dt.date
-        turns_df['date'] = turns_df['checkout_time'].dt.date
+        required_order_cols = ['order_id', 'store_name', 'table_id', 'checkout_time_str',
+                               'total_amount', 'people_count']
+        for col in required_order_cols:
+            if col not in orders_df.columns:
+                if col == 'total_amount' or col == 'people_count':
+                    orders_df[col] = 0
+                else:
+                    orders_df[col] = ''
 
+        if 'checkout_time_str' not in orders_df.columns:
+            if 'checkout_time' in orders_df.columns:
+                orders_df['checkout_time_str'] = orders_df['checkout_time'].astype(str)
+            else:
+                orders_df['checkout_time_str'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        if 'checkout_time' in orders_df.columns and pd.api.types.is_datetime64_any_dtype(orders_df['checkout_time']):
+            orders_df['checkout_time'] = pd.to_datetime(orders_df['checkout_time_str'])
+        else:
+            orders_df['checkout_time'] = pd.to_datetime(orders_df['checkout_time_str'])
+
+        orders_df['date'] = orders_df['checkout_time'].dt.date
+
+        if 'checkout_time' in turns_df.columns and pd.api.types.is_datetime64_any_dtype(turns_df['checkout_time']):
+            pass
+        else:
+            turns_df['checkout_time'] = pd.to_datetime(turns_df['checkout_time'])
+        if 'open_time' in turns_df.columns and not pd.api.types.is_datetime64_any_dtype(turns_df['open_time']):
+            turns_df['open_time'] = pd.to_datetime(turns_df['open_time'])
+
+        turns_df['date'] = turns_df['checkout_time'].dt.date
         turns_df['segment'] = turns_df['checkout_time'].apply(get_segment_from_time)
         turns_df['weekday'] = turns_df['checkout_time'].dt.weekday
         turns_df['weekday_name'] = turns_df['checkout_time'].dt.day_name()
@@ -242,7 +273,10 @@ class DataLoader:
 
     def _create_order_for_turn(self, turn: Dict) -> Dict:
         time_offset = timedelta(minutes=random.randint(-2, 2))
-        order_checkout = turn['checkout_time'] + time_offset
+        checkout = turn.get('checkout_time')
+        if checkout is None:
+            checkout = datetime.now()
+        order_checkout = checkout + time_offset
         table_type = turn.get('table_type', '4人桌')
         if table_type == '2人桌':
             spend = random.randint(60, 180)
@@ -258,8 +292,8 @@ class DataLoader:
             people = random.randint(6, 12)
         return {
             'order_id': f'O_WHOOK_{datetime.now().strftime("%Y%m%d%H%M%S")}_{random.randint(1000,9999)}',
-            'store_name': turn['store_name'],
-            'table_id': turn['table_id'],
+            'store_name': turn.get('store_name', ''),
+            'table_id': turn.get('table_id', ''),
             'checkout_time_str': order_checkout.strftime('%Y-%m-%d %H:%M:%S'),
             'total_amount': spend,
             'people_count': people,

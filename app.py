@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pandas as pd
 from datetime import datetime, date
+from typing import Dict, List
 
 from flask import Flask, jsonify, request, send_file
 from flask.json.provider import DefaultJSONProvider
@@ -297,6 +298,46 @@ def get_month_report():
         return jsonify({'error': str(e)}), 500
 
 
+def _normalize_order_fields(o: Dict) -> Dict:
+    o = o.copy()
+    if 'close_time_str' in o and 'checkout_time_str' not in o:
+        o['checkout_time_str'] = o.pop('close_time_str')
+    if 'checkout_str' in o and 'checkout_time_str' not in o:
+        o['checkout_time_str'] = o.pop('checkout_str')
+    if 'pay_time_str' in o and 'checkout_time_str' not in o:
+        o['checkout_time_str'] = o.pop('pay_time_str')
+    if 'checkout_time' in o and 'checkout_time_str' not in o:
+        ct = o['checkout_time']
+        if isinstance(ct, str):
+            o['checkout_time_str'] = ct
+        elif isinstance(ct, datetime):
+            o['checkout_time_str'] = ct.strftime('%Y-%m-%d %H:%M:%S')
+    if 'checkout_time_str' not in o:
+        o['checkout_time_str'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    if 'is_paid' not in o:
+        o['is_paid'] = True
+    if 'total_amount' not in o:
+        o['total_amount'] = 0
+    if 'people_count' not in o:
+        o['people_count'] = 0
+    return o
+
+
+def _validate_order_fields(o: Dict):
+    missing = []
+    if not o.get('order_id'):
+        missing.append('order_id')
+    if not o.get('store_name'):
+        missing.append('store_name')
+    if not o.get('table_id'):
+        missing.append('table_id')
+    if not o.get('checkout_time_str'):
+        missing.append('checkout_time_str (or close_time_str)')
+    if missing:
+        return f'Missing required fields: {", ".join(missing)}'
+    return None
+
+
 @app.route('/api/webhook/order', methods=['POST'])
 def webhook_order():
     try:
@@ -304,14 +345,25 @@ def webhook_order():
         if not data:
             return jsonify({'error': 'No data provided'}), 400
 
+        normalized_orders = []
         if 'orders' in data and isinstance(data['orders'], list):
-            data_loader.add_orders_batch(data['orders'])
-            count = len(data['orders'])
-        elif 'order_id' in data:
-            data_loader.add_order(data)
+            for idx, o in enumerate(data['orders']):
+                no = _normalize_order_fields(o)
+                err = _validate_order_fields(no)
+                if err:
+                    return jsonify({'error': f'orders[{idx}]: {err}'}), 400
+                normalized_orders.append(no)
+            data_loader.add_orders_batch(normalized_orders)
+            count = len(normalized_orders)
+        elif 'order_id' in data or (isinstance(data, dict) and 'table_id' in data):
+            no = _normalize_order_fields(data)
+            err = _validate_order_fields(no)
+            if err:
+                return jsonify({'error': err}), 400
+            data_loader.add_order(no)
             count = 1
         else:
-            return jsonify({'error': 'Invalid order format'}), 400
+            return jsonify({'error': 'Invalid order format. Need order_id or orders[]'}), 400
 
         _refresh_analyzers()
 
@@ -322,8 +374,46 @@ def webhook_order():
             'merged_count': len(data_loader.get_merged_data()),
             'invalid_count': len(data_loader.get_invalid_orders()),
         })
+    except KeyError as e:
+        return jsonify({'error': f'Missing required field: {e}'}), 400
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+def _normalize_turn_fields(t: Dict) -> Dict:
+    t = t.copy()
+    if 'close_time' in t and 'checkout_time' not in t:
+        t['checkout_time'] = t.pop('close_time')
+    if 'open_time' in t and isinstance(t['open_time'], str):
+        try:
+            t['open_time'] = datetime.fromisoformat(t['open_time'])
+        except (ValueError, TypeError):
+            pass
+    if 'checkout_time' in t and isinstance(t['checkout_time'], str):
+        try:
+            t['checkout_time'] = datetime.fromisoformat(t['checkout_time'])
+        except (ValueError, TypeError):
+            pass
+    if 'status' not in t:
+        t['status'] = 'completed'
+    return t
+
+
+def _validate_turn_fields(t: Dict):
+    missing = []
+    if not t.get('turn_id'):
+        missing.append('turn_id')
+    if not t.get('store_name'):
+        missing.append('store_name')
+    if not t.get('table_id'):
+        missing.append('table_id')
+    if 'open_time' not in t:
+        missing.append('open_time')
+    if 'checkout_time' not in t:
+        missing.append('checkout_time (or close_time)')
+    if missing:
+        return f'Missing required fields: {", ".join(missing)}'
+    return None
 
 
 @app.route('/api/webhook/turn', methods=['POST'])
@@ -333,27 +423,25 @@ def webhook_turn():
         if not data:
             return jsonify({'error': 'No data provided'}), 400
 
+        normalized_turns = []
         if 'turns' in data and isinstance(data['turns'], list):
-            turns = []
-            for t in data['turns']:
-                t_copy = t.copy()
-                if 'open_time' in t_copy and isinstance(t_copy['open_time'], str):
-                    t_copy['open_time'] = datetime.fromisoformat(t_copy['open_time'])
-                if 'checkout_time' in t_copy and isinstance(t_copy['checkout_time'], str):
-                    t_copy['checkout_time'] = datetime.fromisoformat(t_copy['checkout_time'])
-                turns.append(t_copy)
-            data_loader.add_turns_batch(turns)
-            count = len(turns)
-        elif 'turn_id' in data:
-            t_copy = data.copy()
-            if 'open_time' in t_copy and isinstance(t_copy['open_time'], str):
-                t_copy['open_time'] = datetime.fromisoformat(t_copy['open_time'])
-            if 'checkout_time' in t_copy and isinstance(t_copy['checkout_time'], str):
-                t_copy['checkout_time'] = datetime.fromisoformat(t_copy['checkout_time'])
-            data_loader.add_turn(t_copy)
+            for idx, t in enumerate(data['turns']):
+                nt = _normalize_turn_fields(t)
+                err = _validate_turn_fields(nt)
+                if err:
+                    return jsonify({'error': f'turns[{idx}]: {err}'}), 400
+                normalized_turns.append(nt)
+            data_loader.add_turns_batch(normalized_turns)
+            count = len(normalized_turns)
+        elif 'turn_id' in data or (isinstance(data, dict) and 'table_id' in data):
+            nt = _normalize_turn_fields(data)
+            err = _validate_turn_fields(nt)
+            if err:
+                return jsonify({'error': err}), 400
+            data_loader.add_turn(nt)
             count = 1
         else:
-            return jsonify({'error': 'Invalid turn format'}), 400
+            return jsonify({'error': 'Invalid turn format. Need turn_id or turns[]'}), 400
 
         _refresh_analyzers()
 
@@ -363,6 +451,8 @@ def webhook_turn():
             'total_turns': len(data_loader.turn_module.get_all_turns()),
             'merged_count': len(data_loader.get_merged_data()),
         })
+    except KeyError as e:
+        return jsonify({'error': f'Missing required field: {e}'}), 400
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
